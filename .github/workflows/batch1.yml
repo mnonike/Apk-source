@@ -1,0 +1,484 @@
+name: Build MODULI batch 1
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile and add to MODULI
+        run: |
+          set -euo pipefail
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          D8=$(ls -d $ANDROID_HOME/build-tools/*/d8 | sort -V | tail -1)
+          mkdir -p src/com/moduli/runtime stub/com/moduli/runtime stubcls cls dex out
+          curl -fsSL -o zxing.jar https://repo1.maven.org/maven2/com/google/zxing/core/3.5.3/core-3.5.3.jar
+          cat > stub/com/moduli/runtime/ModuliActivity.java <<'JAVA'
+          package com.moduli.runtime;
+          public class ModuliActivity extends android.app.Activity {
+              android.webkit.WebView web;
+              void handle(String s) {}
+          }
+          JAVA
+          cat > src/com/moduli/runtime/ModuliBioActivity.java <<'JAVA'
+          package com.moduli.runtime;
+
+          import android.hardware.biometrics.BiometricManager;
+          import android.hardware.biometrics.BiometricPrompt;
+          import android.os.Build;
+          import android.os.CancellationSignal;
+          import android.security.keystore.KeyGenParameterSpec;
+          import android.security.keystore.KeyPermanentlyInvalidatedException;
+          import android.security.keystore.KeyProperties;
+          import java.security.KeyStore;
+          import javax.crypto.Cipher;
+          import javax.crypto.KeyGenerator;
+          import javax.crypto.SecretKey;
+          import org.json.JSONObject;
+
+          /** Adds real fingerprint / face / screen-lock checks to the quick-export runtime. */
+          public class ModuliBioActivity extends ModuliActivity {
+              private ModuliTools tools;
+
+              private ModuliTools tools() {
+                  if (tools == null) tools = new ModuliTools(this, web);
+                  return tools;
+              }
+
+              @Override protected void onActivityResult(int code, int result, android.content.Intent data) {
+                  if (!tools().activityResult(code, result, data)) super.onActivityResult(code, result, data);
+              }
+
+              @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+                  if (!tools().permissionResult(code, results)) super.onRequestPermissionsResult(code, permissions, results);
+              }
+
+              @Override protected void onPause() {
+                  if (tools != null) tools.stopTorch();
+                  super.onPause();
+              }
+
+              @Override void handle(String raw) {
+                  String id = null;
+                  try {
+                      JSONObject msg = new JSONObject(raw.substring(raw.indexOf('{')));
+                      if ("tool".equals(msg.optString("type"))) {
+                          final JSONObject call = msg;
+                          runOnUiThread(new Runnable() { public void run() { tools().run(call); } });
+                          return;
+                      }
+                      if (!"biometricAuth".equals(msg.optString("type"))) { super.handle(raw); return; }
+                      id = msg.optString("id");
+                      final JSONObject request = msg;
+                      runOnUiThread(new Runnable() { public void run() { authenticate(request); } });
+                  } catch (Exception e) {
+                      if (id == null) super.handle(raw); else result(id, false, "ERROR", String.valueOf(e.getMessage()), null);
+                  }
+              }
+
+              private void authenticate(JSONObject msg) {
+                  final String id = msg.optString("id");
+                  if (Build.VERSION.SDK_INT < 28) { result(id, false, "UNSUPPORTED", "Needs Android 9 or newer.", null); return; }
+                  try {
+                      boolean credential = Build.VERSION.SDK_INT >= 30 && msg.optBoolean("allowDeviceCredential", true);
+                      BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+                              .setTitle(msg.optString("title", "Confirm it is you"));
+                      if (Build.VERSION.SDK_INT >= 30) builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG
+                              | (credential ? BiometricManager.Authenticators.DEVICE_CREDENTIAL : 0));
+                      // Android forbids a Cancel button when the screen lock is allowed.
+                      if (!credential) builder.setNegativeButton("Cancel", getMainExecutor(), new android.content.DialogInterface.OnClickListener() {
+                          public void onClick(android.content.DialogInterface d, int which) { result(id, false, "CANCELED", "Canceled", null); } });
+                      builder.build().authenticate(new BiometricPrompt.CryptoObject(cipher(credential)), new CancellationSignal(), getMainExecutor(),
+                              new BiometricPrompt.AuthenticationCallback() {
+                                  @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
+                                      try {
+                                          // Fails unless Android Keystore itself saw the authentication.
+                                          r.getCryptoObject().getCipher().doFinal(id.getBytes("UTF-8"));
+                                          result(id, true, null, null, "verified by Android Keystore");
+                                      } catch (Exception e) { result(id, false, "KEYSTORE", "Android Keystore rejected the authentication.", null); }
+                                  }
+                                  @Override public void onAuthenticationError(int code, CharSequence text) {
+                                      result(id, false, "ERROR_" + code, String.valueOf(text), null);
+                                  }
+                              });
+                  } catch (Exception e) {
+                      result(id, false, "UNAVAILABLE", "Set up a fingerprint and screen lock, then try again. " + e.getMessage(), null);
+                  }
+              }
+
+              private void result(String id, boolean ok, String code, String error, String strength) {
+                  try {
+                      JSONObject o = new JSONObject().put("id", id).put("ok", ok);
+                      if (code != null) o.put("code", code);
+                      if (error != null) o.put("error", error);
+                      if (strength != null) o.put("strength", strength);
+                      final String js = "window.dispatchEvent(new CustomEvent('moduli-biometric-result',{detail:" + o + "}))";
+                      runOnUiThread(new Runnable() { public void run() { web.evaluateJavascript(js, null); } });
+                  } catch (Exception ignored) { }
+              }
+
+              private static Cipher cipher(boolean credential) throws Exception {
+                  String alias = credential ? "moduli_auth_any_v1" : "moduli_auth_bio_v1";
+                  Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                  try {
+                      c.init(Cipher.ENCRYPT_MODE, key(alias, credential));
+                  } catch (KeyPermanentlyInvalidatedException e) {
+                      KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null); ks.deleteEntry(alias);
+                      c.init(Cipher.ENCRYPT_MODE, key(alias, credential));
+                  }
+                  return c;
+              }
+
+              private static SecretKey key(String alias, boolean credential) throws Exception {
+                  KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
+                  if (ks.containsAlias(alias)) return (SecretKey) ks.getKey(alias, null);
+                  KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT)
+                          .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                          .setKeySize(256).setUserAuthenticationRequired(true);
+                  if (Build.VERSION.SDK_INT >= 30) spec.setUserAuthenticationParameters(0,
+                          KeyProperties.AUTH_BIOMETRIC_STRONG | (credential ? KeyProperties.AUTH_DEVICE_CREDENTIAL : 0));
+                  KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                  g.init(spec.build());
+                  return g.generateKey();
+              }
+          }
+          JAVA
+          cat > src/com/moduli/runtime/ModuliTools.java <<'JAVA'
+          package com.moduli.runtime;
+
+          import android.app.Activity;
+          import android.content.ActivityNotFoundException;
+          import android.content.ContentUris;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.content.pm.ShortcutInfo;
+          import android.content.pm.ShortcutManager;
+          import android.database.Cursor;
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.drawable.Icon;
+          import android.hardware.camera2.CameraCharacteristics;
+          import android.hardware.camera2.CameraManager;
+          import android.media.AudioManager;
+          import android.media.MediaMetadataRetriever;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.VibrationEffect;
+          import android.os.Vibrator;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.util.Size;
+          import android.view.WindowManager;
+          import android.webkit.WebView;
+          import com.google.zxing.BinaryBitmap;
+          import com.google.zxing.DecodeHintType;
+          import com.google.zxing.MultiFormatReader;
+          import com.google.zxing.NotFoundException;
+          import com.google.zxing.RGBLuminanceSource;
+          import com.google.zxing.Result;
+          import com.google.zxing.common.HybridBinarizer;
+          import java.io.ByteArrayOutputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.EnumMap;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          /** Device tools: scanner, gallery, video, files, brightness, volume, vibration, torch, shortcuts. */
+          public class ModuliTools {
+              private static final int SAVE = 9101, VIDEO = 9102, CAMERA_PERMISSION = 9201, GALLERY_PERMISSION = 9202;
+              private final Activity app;
+              private final WebView web;
+              private final Handler main = new Handler(Looper.getMainLooper());
+              private final ExecutorService worker = Executors.newSingleThreadExecutor();
+              private String saveId, videoId, galleryId;
+              private int galleryOffset;
+              private byte[] saveBytes;
+              private boolean torchOn;
+              private int torchRun;
+              private boolean launchUsed;
+
+              ModuliTools(Activity app, WebView web) { this.app = app; this.web = web; }
+
+              void run(JSONObject m) {
+                  String id = m.optString("id"), op = m.optString("op");
+                  try {
+                      if (op.equals("launch")) {
+                          String screen = launchUsed ? null : app.getIntent().getStringExtra("moduli.screen");
+                          launchUsed = true;
+                          send(id, new JSONObject().put("screen", screen == null ? "" : screen));
+                      } else if (op.equals("shortcuts")) shortcuts(id, m.getJSONArray("items"));
+                      else if (op.equals("brightness")) {
+                          WindowManager.LayoutParams p = app.getWindow().getAttributes();
+                          double v = m.optDouble("value", -1);
+                          p.screenBrightness = v < 0 ? -1f : (float) Math.max(0.01, Math.min(1, v));
+                          app.getWindow().setAttributes(p);
+                          send(id, new JSONObject());
+                      } else if (op.equals("volume")) {
+                          AudioManager audio = (AudioManager) app.getSystemService(Context.AUDIO_SERVICE);
+                          int max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+                          double v = m.optDouble("value", -1);
+                          if (v >= 0) audio.setStreamVolume(AudioManager.STREAM_MUSIC, (int) Math.round(Math.min(1, v) * max), AudioManager.FLAG_SHOW_UI);
+                          send(id, new JSONObject().put("level", audio.getStreamVolume(AudioManager.STREAM_MUSIC) / (double) max));
+                      } else if (op.equals("vibrate")) vibrate(id, m.getJSONArray("pattern"));
+                      else if (op.equals("torch")) torch(id, m.optString("mode", "off"));
+                      else if (op.equals("save")) save(id, m);
+                      else if (op.equals("video")) video(id);
+                      else if (op.equals("open")) open(id, m.optString("uri"), m.optString("mime"));
+                      else if (op.equals("gallery")) gallery(id, m.optInt("offset", 0));
+                      else if (op.equals("scan")) scan(id, m.optString("image"));
+                      else fail(id, "Unknown tool: " + op);
+                  } catch (Exception e) { fail(id, String.valueOf(e.getMessage())); }
+              }
+
+              private void send(final String id, final JSONObject out) {
+                  try { if (!out.has("ok")) out.put("ok", true); out.put("id", id); } catch (Exception ignored) { }
+                  final String js = "window.dispatchEvent(new CustomEvent('moduli-tool-result',{detail:" + out + "}))";
+                  main.post(new Runnable() { public void run() { web.evaluateJavascript(js, null); } });
+              }
+
+              private void fail(String id, String why) {
+                  try { send(id, new JSONObject().put("ok", false).put("error", why)); } catch (Exception ignored) { }
+              }
+
+              private void shortcuts(String id, JSONArray items) throws Exception {
+                  if (Build.VERSION.SDK_INT < 25) { fail(id, "Shortcuts need Android 7.1 or newer."); return; }
+                  ShortcutManager manager = app.getSystemService(ShortcutManager.class);
+                  ArrayList<ShortcutInfo> list = new ArrayList<ShortcutInfo>();
+                  for (int i = 0; i < items.length() && i < 4; i++) {
+                      JSONObject item = items.getJSONObject(i);
+                      Intent open = new Intent(app, app.getClass()).setAction(Intent.ACTION_VIEW).putExtra("moduli.screen", item.getString("screen"));
+                      list.add(new ShortcutInfo.Builder(app, "screen-" + i).setShortLabel(item.getString("label"))
+                              .setIcon(Icon.createWithResource(app, app.getApplicationInfo().icon)).setIntent(open).build());
+                  }
+                  manager.setDynamicShortcuts(list);
+                  send(id, new JSONObject().put("count", list.size()));
+              }
+
+              private void vibrate(String id, JSONArray values) throws Exception {
+                  Vibrator vibrator = (Vibrator) app.getSystemService(Context.VIBRATOR_SERVICE);
+                  if (vibrator == null || !vibrator.hasVibrator()) { fail(id, "This phone cannot vibrate."); return; }
+                  vibrator.cancel();
+                  if (values.length() > 0) {
+                      long[] pattern = new long[values.length()];
+                      for (int i = 0; i < pattern.length; i++) pattern[i] = Math.max(0, Math.min(5000, values.getLong(i)));
+                      if (Build.VERSION.SDK_INT >= 26) vibrator.vibrate(VibrationEffect.createWaveform(pattern, -1));
+                      else vibrator.vibrate(pattern, -1);
+                  }
+                  send(id, new JSONObject());
+              }
+
+              private void torch(String id, String mode) throws Exception {
+                  final CameraManager cameras = (CameraManager) app.getSystemService(Context.CAMERA_SERVICE);
+                  String found = null;
+                  for (String camera : cameras.getCameraIdList()) {
+                      Boolean flash = cameras.getCameraCharacteristics(camera).get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                      if (flash != null && flash) { found = camera; break; }
+                  }
+                  if (found == null) { fail(id, "No flashlight on this phone."); return; }
+                  stopTorch();
+                  if (mode.equals("on")) { cameras.setTorchMode(found, true); torchOn = true; }
+                  else if (mode.equals("strobe") || mode.equals("sos")) {
+                      // Durations alternate on, off, on, off.
+                      final int[] steps = mode.equals("sos")
+                              ? new int[]{200,200,200,200,200,600, 600,200,600,200,600,600, 200,200,200,200,200,1400}
+                              : new int[]{100,100};
+                      final String camera = found;
+                      final int run = ++torchRun;
+                      main.post(new Runnable() {
+                          int step = 0;
+                          public void run() {
+                              if (run != torchRun) return;
+                              try { torchOn = step % 2 == 0; cameras.setTorchMode(camera, torchOn); } catch (Exception e) { return; }
+                              main.postDelayed(this, steps[step++ % steps.length]);
+                          }
+                      });
+                  }
+                  send(id, new JSONObject());
+              }
+
+              void stopTorch() {
+                  torchRun++;
+                  if (!torchOn) return;
+                  torchOn = false;
+                  try {
+                      CameraManager cameras = (CameraManager) app.getSystemService(Context.CAMERA_SERVICE);
+                      for (String camera : cameras.getCameraIdList()) try { cameras.setTorchMode(camera, false); } catch (Exception ignored) { }
+                  } catch (Exception ignored) { }
+              }
+
+              private void save(String id, JSONObject m) {
+                  saveBytes = m.has("base64") ? Base64.decode(m.optString("base64"), Base64.DEFAULT) : m.optString("text").getBytes(java.nio.charset.Charset.forName("UTF-8"));
+                  saveId = id;
+                  Intent pick = new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                          .setType(m.optString("mime", "text/plain")).putExtra(Intent.EXTRA_TITLE, m.optString("name", "file.txt"));
+                  try { app.startActivityForResult(pick, SAVE); } catch (ActivityNotFoundException e) { fail(id, "No file manager is available."); }
+              }
+
+              private boolean declared(String permission) {
+                  try {
+                      String[] all = app.getPackageManager().getPackageInfo(app.getPackageName(), PackageManager.GET_PERMISSIONS).requestedPermissions;
+                      if (all != null) for (String p : all) if (p.equals(permission)) return true;
+                  } catch (Exception ignored) { }
+                  return false;
+              }
+
+              private boolean granted(String permission) { return app.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED; }
+
+              private void video(String id) {
+                  videoId = id;
+                  if (declared("android.permission.CAMERA") && !granted("android.permission.CAMERA")) {
+                      app.requestPermissions(new String[]{"android.permission.CAMERA"}, CAMERA_PERMISSION);
+                      return;
+                  }
+                  try { app.startActivityForResult(new Intent(MediaStore.ACTION_VIDEO_CAPTURE), VIDEO); }
+                  catch (Exception e) { fail(id, "No camera app can record video."); }
+              }
+
+              private void open(String id, String uri, String mime) {
+                  Uri target = Uri.parse(uri);
+                  if (!"content".equals(target.getScheme())) { fail(id, "Unsupported file."); return; }
+                  try {
+                      app.startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(target, mime).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+                      send(id, new JSONObject());
+                  } catch (Exception e) { fail(id, "No app can open this file."); }
+              }
+
+              private String[] galleryPermissions() {
+                  return Build.VERSION.SDK_INT >= 33
+                          ? new String[]{"android.permission.READ_MEDIA_IMAGES", "android.permission.READ_MEDIA_VIDEO"}
+                          : new String[]{"android.permission.READ_EXTERNAL_STORAGE"};
+              }
+
+              private void gallery(String id, int offset) {
+                  galleryId = id; galleryOffset = offset;
+                  for (String p : galleryPermissions()) if (!granted(p)) { app.requestPermissions(galleryPermissions(), GALLERY_PERMISSION); return; }
+                  load(id, offset);
+              }
+
+              private void load(final String id, final int offset) {
+                  worker.execute(new Runnable() { public void run() {
+                      try {
+                          JSONArray items = new JSONArray();
+                          Uri files = MediaStore.Files.getContentUri("external");
+                          Cursor c = app.getContentResolver().query(files,
+                                  new String[]{MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.MEDIA_TYPE},
+                                  MediaStore.Files.FileColumns.MEDIA_TYPE + " IN (1,3)", null, MediaStore.Files.FileColumns.DATE_ADDED + " DESC");
+                          int total = 0;
+                          try {
+                              total = c == null ? 0 : c.getCount();
+                              if (c != null && c.moveToPosition(offset)) do {
+                                  long media = c.getLong(0);
+                                  boolean isVideo = c.getInt(1) == 3;
+                                  Uri uri = ContentUris.withAppendedId(isVideo ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI : MediaStore.Images.Media.EXTERNAL_CONTENT_URI, media);
+                                  items.put(new JSONObject().put("uri", uri.toString()).put("mime", isVideo ? "video/*" : "image/*").put("thumb", thumbnail(uri, media, isVideo)));
+                              } while (items.length() < 30 && c.moveToNext());
+                          } finally { if (c != null) c.close(); }
+                          if (total == 0 && !granted(galleryPermissions()[0])) { fail(id, "Photo access was not allowed."); return; }
+                          send(id, new JSONObject().put("items", items).put("total", total));
+                      } catch (Exception e) { fail(id, String.valueOf(e.getMessage())); }
+                  } });
+              }
+
+              @SuppressWarnings("deprecation")
+              private String thumbnail(Uri uri, long media, boolean isVideo) {
+                  try {
+                      Bitmap b;
+                      if (Build.VERSION.SDK_INT >= 29) b = app.getContentResolver().loadThumbnail(uri, new Size(240, 240), null);
+                      else if (isVideo) b = MediaStore.Video.Thumbnails.getThumbnail(app.getContentResolver(), media, MediaStore.Video.Thumbnails.MINI_KIND, null);
+                      else b = MediaStore.Images.Thumbnails.getThumbnail(app.getContentResolver(), media, MediaStore.Images.Thumbnails.MINI_KIND, null);
+                      return jpeg(b);
+                  } catch (Exception e) { return ""; }
+              }
+
+              private static String jpeg(Bitmap b) {
+                  if (b == null) return "";
+                  ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                  b.compress(Bitmap.CompressFormat.JPEG, 70, bytes);
+                  return "data:image/jpeg;base64," + Base64.encodeToString(bytes.toByteArray(), Base64.NO_WRAP);
+              }
+
+              private void scan(final String id, final String image) {
+                  worker.execute(new Runnable() { public void run() {
+                      try {
+                          byte[] data = Base64.decode(image.substring(image.indexOf(',') + 1), Base64.DEFAULT);
+                          Bitmap b = BitmapFactory.decodeByteArray(data, 0, data.length);
+                          int w = b.getWidth(), h = b.getHeight();
+                          int[] pixels = new int[w * h];
+                          b.getPixels(pixels, 0, w, 0, 0, w, h);
+                          EnumMap<DecodeHintType, Object> hints = new EnumMap<DecodeHintType, Object>(DecodeHintType.class);
+                          hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
+                          Result found = new MultiFormatReader().decode(new BinaryBitmap(new HybridBinarizer(new RGBLuminanceSource(w, h, pixels))), hints);
+                          send(id, new JSONObject().put("text", found.getText()).put("format", found.getBarcodeFormat().toString()));
+                      } catch (NotFoundException none) {
+                          send(id, new JSONObject());
+                      } catch (Exception e) { fail(id, String.valueOf(e.getMessage())); }
+                  } });
+              }
+
+              boolean activityResult(int code, int result, final Intent data) {
+                  if (code != SAVE && code != VIDEO) return false;
+                  final String id = code == SAVE ? saveId : videoId;
+                  final Uri uri = result == Activity.RESULT_OK && data != null ? data.getData() : null;
+                  if (uri == null) { fail(id, "Cancelled."); return true; }
+                  if (code == SAVE) {
+                      final byte[] bytes = saveBytes;
+                      saveBytes = null;
+                      worker.execute(new Runnable() { public void run() {
+                          try {
+                              OutputStream out = app.getContentResolver().openOutputStream(uri);
+                              try { out.write(bytes); } finally { out.close(); }
+                              send(id, new JSONObject());
+                          } catch (Exception e) { fail(id, "Could not save the file."); }
+                      } });
+                  } else worker.execute(new Runnable() { public void run() {
+                      MediaMetadataRetriever info = new MediaMetadataRetriever();
+                      try {
+                          info.setDataSource(app, uri);
+                          String ms = info.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                          send(id, new JSONObject().put("uri", uri.toString()).put("thumb", jpeg(info.getFrameAtTime()))
+                                  .put("seconds", ms == null ? 0 : Long.parseLong(ms) / 1000));
+                      } catch (Exception e) { fail(id, "Could not read the video."); }
+                      finally { try { info.release(); } catch (Exception ignored) { } }
+                  } });
+                  return true;
+              }
+
+              boolean permissionResult(int code, int[] results) {
+                  if (code == CAMERA_PERMISSION) {
+                      if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) video(videoId);
+                      else fail(videoId, "Camera access was not allowed.");
+                      return true;
+                  }
+                  if (code == GALLERY_PERMISSION) { load(galleryId, galleryOffset); return true; }
+                  return false;
+              }
+          }
+          JAVA
+          javac -source 8 -target 8 -bootclasspath "$JAR" -d stubcls stub/com/moduli/runtime/ModuliActivity.java
+          javac -source 8 -target 8 -bootclasspath "$JAR" -classpath stubcls:zxing.jar -d cls src/com/moduli/runtime/*.java
+          "$D8" --release --min-api 24 --lib "$JAR" --classpath stubcls --output dex cls/com/moduli/runtime/*.class zxing.jar
+          test ! -e dex/classes2.dex
+          python3 - <<'PY'
+          import base64
+          html = open('MODULI-batch1-ready.html', encoding='utf-8', newline='').read()
+          mark = '<script type="text/plain" id="moduli-android-shell"'
+          assert html.count(mark) == 1, 'wrong HTML file'
+          dex = base64.b64encode(open('dex/classes.dex', 'rb').read()).decode()
+          tag = '<script type="text/plain" id="moduli-bio-dex">' + dex + '</script>\n'
+          open('out/MODULI-batch1.html', 'w', encoding='utf-8', newline='').write(html.replace(mark, tag + mark))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MODULI-batch1
+          path: out/MODULI-batch1.html
