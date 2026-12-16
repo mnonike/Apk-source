@@ -1,0 +1,140 @@
+name: Add fingerprint to MODULI
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Compile and add to MODULI
+        run: |
+          set -euo pipefail
+          JAR=$(ls -d $ANDROID_HOME/platforms/android-*/android.jar | sort -V | tail -1)
+          D8=$(ls -d $ANDROID_HOME/build-tools/*/d8 | sort -V | tail -1)
+          mkdir -p src/com/moduli/runtime stub/com/moduli/runtime stubcls cls dex out
+          cat > stub/com/moduli/runtime/ModuliActivity.java <<'JAVA'
+          package com.moduli.runtime;
+          public class ModuliActivity extends android.app.Activity {
+              android.webkit.WebView web;
+              void handle(String s) {}
+          }
+          JAVA
+          cat > src/com/moduli/runtime/ModuliBioActivity.java <<'JAVA'
+          package com.moduli.runtime;
+
+          import android.hardware.biometrics.BiometricManager;
+          import android.hardware.biometrics.BiometricPrompt;
+          import android.os.Build;
+          import android.os.CancellationSignal;
+          import android.security.keystore.KeyGenParameterSpec;
+          import android.security.keystore.KeyPermanentlyInvalidatedException;
+          import android.security.keystore.KeyProperties;
+          import java.security.KeyStore;
+          import javax.crypto.Cipher;
+          import javax.crypto.KeyGenerator;
+          import javax.crypto.SecretKey;
+          import org.json.JSONObject;
+
+          /** Adds real fingerprint / face / screen-lock checks to the quick-export runtime. */
+          public class ModuliBioActivity extends ModuliActivity {
+              @Override void handle(String raw) {
+                  String id = null;
+                  try {
+                      JSONObject msg = new JSONObject(raw.substring(raw.indexOf('{')));
+                      if (!"biometricAuth".equals(msg.optString("type"))) { super.handle(raw); return; }
+                      id = msg.optString("id");
+                      final JSONObject request = msg;
+                      runOnUiThread(new Runnable() { public void run() { authenticate(request); } });
+                  } catch (Exception e) {
+                      if (id == null) super.handle(raw); else result(id, false, "ERROR", String.valueOf(e.getMessage()), null);
+                  }
+              }
+
+              private void authenticate(JSONObject msg) {
+                  final String id = msg.optString("id");
+                  if (Build.VERSION.SDK_INT < 28) { result(id, false, "UNSUPPORTED", "Needs Android 9 or newer.", null); return; }
+                  try {
+                      boolean credential = Build.VERSION.SDK_INT >= 30 && msg.optBoolean("allowDeviceCredential", true);
+                      BiometricPrompt.Builder builder = new BiometricPrompt.Builder(this)
+                              .setTitle(msg.optString("title", "Confirm it is you"));
+                      if (Build.VERSION.SDK_INT >= 30) builder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG
+                              | (credential ? BiometricManager.Authenticators.DEVICE_CREDENTIAL : 0));
+                      // Android forbids a Cancel button when the screen lock is allowed.
+                      if (!credential) builder.setNegativeButton("Cancel", getMainExecutor(), new android.content.DialogInterface.OnClickListener() {
+                          public void onClick(android.content.DialogInterface d, int which) { result(id, false, "CANCELED", "Canceled", null); } });
+                      builder.build().authenticate(new BiometricPrompt.CryptoObject(cipher(credential)), new CancellationSignal(), getMainExecutor(),
+                              new BiometricPrompt.AuthenticationCallback() {
+                                  @Override public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
+                                      try {
+                                          // Fails unless Android Keystore itself saw the authentication.
+                                          r.getCryptoObject().getCipher().doFinal(id.getBytes("UTF-8"));
+                                          result(id, true, null, null, "verified by Android Keystore");
+                                      } catch (Exception e) { result(id, false, "KEYSTORE", "Android Keystore rejected the authentication.", null); }
+                                  }
+                                  @Override public void onAuthenticationError(int code, CharSequence text) {
+                                      result(id, false, "ERROR_" + code, String.valueOf(text), null);
+                                  }
+                              });
+                  } catch (Exception e) {
+                      result(id, false, "UNAVAILABLE", "Set up a fingerprint and screen lock, then try again. " + e.getMessage(), null);
+                  }
+              }
+
+              private void result(String id, boolean ok, String code, String error, String strength) {
+                  try {
+                      JSONObject o = new JSONObject().put("id", id).put("ok", ok);
+                      if (code != null) o.put("code", code);
+                      if (error != null) o.put("error", error);
+                      if (strength != null) o.put("strength", strength);
+                      final String js = "window.dispatchEvent(new CustomEvent('moduli-biometric-result',{detail:" + o + "}))";
+                      runOnUiThread(new Runnable() { public void run() { web.evaluateJavascript(js, null); } });
+                  } catch (Exception ignored) { }
+              }
+
+              private static Cipher cipher(boolean credential) throws Exception {
+                  String alias = credential ? "moduli_auth_any_v1" : "moduli_auth_bio_v1";
+                  Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
+                  try {
+                      c.init(Cipher.ENCRYPT_MODE, key(alias, credential));
+                  } catch (KeyPermanentlyInvalidatedException e) {
+                      KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null); ks.deleteEntry(alias);
+                      c.init(Cipher.ENCRYPT_MODE, key(alias, credential));
+                  }
+                  return c;
+              }
+
+              private static SecretKey key(String alias, boolean credential) throws Exception {
+                  KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null);
+                  if (ks.containsAlias(alias)) return (SecretKey) ks.getKey(alias, null);
+                  KeyGenParameterSpec.Builder spec = new KeyGenParameterSpec.Builder(alias, KeyProperties.PURPOSE_ENCRYPT)
+                          .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                          .setKeySize(256).setUserAuthenticationRequired(true);
+                  if (Build.VERSION.SDK_INT >= 30) spec.setUserAuthenticationParameters(0,
+                          KeyProperties.AUTH_BIOMETRIC_STRONG | (credential ? KeyProperties.AUTH_DEVICE_CREDENTIAL : 0));
+                  KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
+                  g.init(spec.build());
+                  return g.generateKey();
+              }
+          }
+          JAVA
+          javac -source 8 -target 8 -bootclasspath "$JAR" -d stubcls stub/com/moduli/runtime/ModuliActivity.java
+          javac -source 8 -target 8 -bootclasspath "$JAR" -classpath stubcls -d cls src/com/moduli/runtime/ModuliBioActivity.java
+          "$D8" --min-api 24 --lib "$JAR" --classpath stubcls --output dex cls/com/moduli/runtime/*.class
+          python3 - <<'PY'
+          import base64
+          html = open('MODULI-fingerprint-ready.html', encoding='utf-8', newline='').read()
+          mark = '<script type="text/plain" id="moduli-android-shell"'
+          assert html.count(mark) == 1, 'wrong HTML file'
+          dex = base64.b64encode(open('dex/classes.dex', 'rb').read()).decode()
+          tag = '<script type="text/plain" id="moduli-bio-dex">' + dex + '</script>\n'
+          open('out/MODULI-with-fingerprint.html', 'w', encoding='utf-8', newline='').write(html.replace(mark, tag + mark))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MODULI-with-fingerprint
+          path: out/MODULI-with-fingerprint.html
