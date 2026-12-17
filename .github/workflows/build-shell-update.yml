@@ -1,0 +1,44 @@
+name: Build shell
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [source.zip, .github/workflows/build-shell.yml]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Unzip source
+        run: |
+          unzip -q source.zip -d src
+          SETTINGS=$(find src -name 'settings.gradle*' | head -n 1)
+          test -n "$SETTINGS" || { echo "No settings.gradle in source.zip"; exit 1; }
+          echo "PROJECT=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
+
+      - name: Build
+        run: gradle -p "$PROJECT" assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK and dex
+        run: |
+          mkdir out
+          find "$PROJECT" -path '*outputs/apk/release/*.apk' -exec cp {} out/ \;
+          APK=$(ls out/*.apk | head -n 1)
+          unzip -o "$APK" 'classes*.dex' -d out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: shell
+          path: out/
+          if-no-files-found: error
